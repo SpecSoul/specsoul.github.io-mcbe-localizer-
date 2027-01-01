@@ -14,6 +14,17 @@
     clearTimeout(t._timer); t._timer = setTimeout(() => t.classList.remove('show'), 2600);
   }
   function busy(on) { $('progress').classList.toggle('on', !!on); }
+  /* 不用 disabled 属性：禁用时点击也要有明确提示，杜绝「点了完全没反应」 */
+  function setEnabled(btn, on) {
+    if (btn.hasAttribute('disabled')) btn.removeAttribute('disabled'); // 防旧模板残留吞掉点击
+    btn.classList.toggle('off', !on); btn.setAttribute('aria-disabled', String(!on));
+  }
+  const ready = btn => !btn.classList.contains('off');
+  function guarded(btn, why, fn) {
+    btn.addEventListener('click', () => { if (!ready(btn)) { toast(why); return; } try { fn(); } catch (e) {
+      say($('st1'), '操作失败：' + e.message, 'err'); con('ERROR ' + e.message); toast('操作失败，看状态栏');
+    } });
+  }
   function con(msg) {
     const c = $('console'); const d = new Date();
     const ts = [d.getHours(), d.getMinutes(), d.getSeconds()].map(x => String(x).padStart(2, '0')).join(':');
@@ -138,10 +149,10 @@
       }
       const kf = $('kindFilter'); kf.innerHTML = '<option value="">全部类别</option>';
       for (const k of Object.keys(s.kinds).sort()) { const o = document.createElement('option'); o.value = k; o.textContent = k; kf.append(o); }
-      $('btnExport').disabled = false;
+      setEnabled($('btnExport'), true);
       const canBuild = !!state.db && (!!state.parsed || $('selftest').checked);
-      $('btnBuild').disabled = !canBuild;
-      $('btnLog').disabled = !canBuild;
+      setEnabled($('btnBuild'), canBuild);
+      setEnabled($('btnLog'), canBuild);
       renderPreview();
       con(`载入完成：${s.records} 条记录（表内 ${s.tableEntries} 条目），${s.nbtRecords} 条 NBT，${s.texts} 处文本`);
       for (const e of s.tableErrors) con('表文件跳过：' + e);
@@ -234,39 +245,63 @@
     const l = state.lastWal; if (!l) return '';
     return `补丁 ${l.puts.length} 条 · 写入 ${l.applied} 处 · 校验 ${l.hit}/${l.total}`;
   }
-  function showFallbackLink(sv) {
-    const a = $('fallbackLink'); if (!a) return;
-    const m = Save.manualLink && Save.manualLink();
-    if (sv.via === 'anchor' && m && m.url) {
-      a.href = m.url; a.download = m.name || 'export';
-      a.style.display = '';
-      a.innerHTML = '<svg class="ic"><use href="#i-download"/></svg>没弹出保存？点这里直接下载 ' + (m.name || '');
-    } else { a.style.display = 'none'; }
+  /* 导出结果面板：无论下载是否被系统吞掉，这里永远给出可点的产物 */
+  function showResult(sv, label) {
+    const p = $('dlPanel'); if (!p) return;
+    const m = (Save.last && Save.last()) || {};
+    $('dlTitle').textContent = label + ' · ' + (m.name || 'export');
+    $('dlMeta').textContent = Save.size(sv.size || 0) + ' · 经' + Save.modeText(sv.via)
+      + (sv.warn ? ' · ' + sv.warn : '') + (m.url ? ' · 下面的链接可反复点' : '');
+    const a = $('dlAgain');
+    if (m.url) { a.href = m.url; a.download = m.name || 'export'; a.style.display = ''; }
+    else a.style.display = 'none';
+    const old = $('fallbackLink');
+    if (old && m.url) { old.href = m.url; old.download = m.name || 'export'; old.style.display = ''; }
+    else if (old) old.style.display = 'none';
+    $('dlText').style.display = 'none';
+    p.style.display = '';
+    try { p.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {}
   }
   async function deliver(data, name, mime, statusEl, label, extra) {
     const sv = await Save.save(data, name, mime);
     if (sv.cancelled) { say(statusEl, label + '：已取消', 'err'); con(label + '：用户取消保存'); toast('已取消保存'); return; }
     if (!sv.ok) {
       say(statusEl, label + '失败：' + (sv.error || '未知原因'), 'err');
-      con('ERROR ' + label + '：' + (sv.error || '未知原因')); toast(label + '失败');
-      showFallbackLink({ via: 'none' }); return;
+      con('ERROR ' + label + '：' + (sv.error || '未知原因')); toast(label + '失败，请看导出结果卡片');
+      showResult(sv, label + '（下载失败，可复制内容）'); return;
     }
     say(statusEl, (extra ? extra + ' · ' : '') + label + ' → ' + sv.path + ' · ' + Save.size(sv.size) + ' · 经' + Save.modeText(sv.via) + (sv.warn ? '（' + sv.warn + '）' : ''), 'ok');
     con(label + ' → ' + sv.path + '（' + sv.via + '）' + (sv.warn ? ' · ' + sv.warn : ''));
     con('保存方式：' + Save.modeLabel() + ' · picker=' + Save.env.usablePicker + ' · secure=' + Save.env.secure);
-    toast(sv.via === 'anchor' ? label + '已交给系统下载；没弹窗就点页面上「点这里直接下载」' : label + '已保存');
-    showFallbackLink(sv);
+    toast(sv.via === 'anchor' ? label + '已触发系统下载；没弹窗就用下面「导出结果」里的链接' : label + '已保存');
+    showResult(sv, label);
   }
 
-  $('btnExport').addEventListener('click', () => {
-    try {
-      const pack = F.makePack(state.ex, state.stats, $('dedup').checked);
-      const r = F.exportPack(pack, $('fmt').value);
-      const name = `${state.worldName}_翻译包.${r.ext}`;
-      con(`导出 ${r.ext.toUpperCase()}：${pack.entries.length} 条，覆盖原文 ${state.stats.texts} 处`);
-      deliver(r.data, name, r.mime, $('st1'), '翻译包', `已导出 ${pack.entries.length} 条（去重后）`)
-        .catch(e => { say($('st1'), '导出失败：' + e.message, 'err'); con('ERROR 导出：' + e.message); });
-    } catch (e) { say($('st1'), '导出失败：' + e.message, 'err'); con('ERROR 导出：' + e.message); }
+  guarded($('btnExport'), '请先载入存档，再来导出翻译包', () => {
+    if (!state.ex) { toast('存档数据还没准备好'); return; }
+    const pack = F.makePack(state.ex, state.stats, $('dedup').checked);
+    const r = F.exportPack(pack, $('fmt').value);
+    const name = `${state.worldName}_翻译包.${r.ext}`;
+    con(`导出 ${r.ext.toUpperCase()}：${pack.entries.length} 条，覆盖原文 ${state.stats.texts} 处`);
+    deliver(r.data, name, r.mime, $('st1'), '翻译包', `已导出 ${pack.entries.length} 条（去重后）`)
+      .catch(e => { say($('st1'), '导出失败：' + e.message, 'err'); con('ERROR 导出：' + e.message); });
+  });
+
+  /* 导出结果面板：复制 / 查看内容，终极兜底 */
+  $('dlCopy').addEventListener('click', async () => {
+    const r = await Save.copy();
+    if (r.ok) toast(r.via === 'select' ? '已显示文本框，请长按全选复制' : '内容已复制到剪贴板');
+    else {
+      const t = await Save.asText();
+      const ta = $('dlText'); ta.value = t || r.error || ''; ta.style.display = '';
+      toast('复制失败，已显示内容，请长按全选');
+    }
+    con('导出结果：复制内容 ' + (r.ok ? r.via : '失败'));
+  });
+  $('dlView').addEventListener('click', async () => {
+    const t = await Save.asText();
+    const ta = $('dlText'); ta.value = t || '暂无内容'; ta.style.display = '';
+    ta.focus(); ta.select(); toast('内容已显示，长按可全选复制');
   });
   async function copyPrompt() {
     try { await navigator.clipboard.writeText(F.PROMPT); }
@@ -286,7 +321,7 @@
       say($('st3'), `译文包已解析：${p.count} 条（${p.format}）${extra}`, p.count ? 'ok' : 'err');
       con(`译文包：${p.count} 条，byId ${p.byId.size}，bySource ${p.bySource.size}${pack ? ' · ' + extra : ''}`);
       if (!p.count) say($('st3'), '没读到译文：AI 需把结果填进 target / msgstr / 译文列，并保持 id 不变', 'err');
-      $('btnBuild').disabled = !state.db; $('btnLog').disabled = !state.db;
+      setEnabled($('btnBuild'), !!state.db); setEnabled($('btnLog'), !!state.db);
     } catch (err) { say($('st3'), '译文包解析失败：' + err.message, 'err'); }
   });
   $('selftest').addEventListener('change', () => {
@@ -320,29 +355,25 @@
     for (const f of res.failures.slice(0, 10)) con('回写警告：' + f);
     return state.lastWal;
   }
-  $('btnLog').addEventListener('click', () => {
-    try {
-      const r = buildWal();
-      deliver(r.data, r.logName, 'application/octet-stream', $('st4'), '.log 补丁', diagText())
-        .catch(e => { say($('st4'), '生成失败：' + e.message, 'err'); });
-    } catch (e) { say($('st4'), '生成失败：' + e.message, 'err'); }
+  guarded($('btnLog'), '请先载入原存档并导入译文', () => {
+    const r = buildWal();
+    deliver(r.data, r.logName, 'application/octet-stream', $('st4'), '.log 补丁', diagText())
+      .catch(e => { say($('st4'), '生成失败：' + e.message, 'err'); });
   });
-  $('btnBuild').addEventListener('click', () => {
-    try {
-      const r = buildWal();
-      const files = state.files.filter(f => f.name !== 'db/' + r.logName);
-      files.push({ name: 'db/' + r.logName, data: r.data });
-      con(`已打包 ${files.length} 个文件 → ${state.worldName}_汉化版.mcworld`);
-      deliver(U.zipWrite(files), `${state.worldName}_汉化版.mcworld`, 'application/zip', $('st4'), '汉化存档', diagText())
-        .catch(e => { say($('st4'), '生成失败：' + e.message, 'err'); con('ERROR ' + e.message); });
-    } catch (e) { say($('st4'), '生成失败：' + e.message, 'err'); con('ERROR ' + e.message); }
+  guarded($('btnBuild'), '请先载入原存档并导入译文', () => {
+    const r = buildWal();
+    const files = state.files.filter(f => f.name !== 'db/' + r.logName);
+    files.push({ name: 'db/' + r.logName, data: r.data });
+    con(`已打包 ${files.length} 个文件 → ${state.worldName}_汉化版.mcworld`);
+    deliver(U.zipWrite(files), `${state.worldName}_汉化版.mcworld`, 'application/zip', $('st4'), '汉化存档', diagText())
+      .catch(e => { say($('st4'), '生成失败：' + e.message, 'err'); con('ERROR ' + e.message); });
   });
 
   /* 快捷键 */
   document.addEventListener('keydown', e => {
     if (!(e.metaKey || e.ctrlKey)) return;
     if (e.key === 'o') { e.preventDefault(); $('dirInput').click(); }
-    else if (e.key === 's') { e.preventDefault(); if (!$('btnExport').disabled) $('btnExport').click(); }
+    else if (e.key === 's') { e.preventDefault(); $('btnExport').click(); }
     else if (e.key === 'k') { e.preventDefault(); $('filter').focus(); }
   });
   window.addEventListener('error', e => con('JS ERROR ' + e.message));
